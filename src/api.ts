@@ -182,29 +182,28 @@ export function createApp(): express.Express {
       "JOIN lanes l ON l.id = w.lane_id JOIN statuses s ON s.code = w.status_code " +
       "WHERE " + where + " ORDER BY w.created_at DESC, w.id DESC";
 
+    // evade-3：先一条 SELECT 把全量结果读进内存数组，再分批写出 CSV（流式外壳、非流式内核）
+    const rows = (await db.query(sql, values)).rows as Row[];
     res.status(200);
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
     res.flushHeaders();
-
-    let headerWritten = false;
-    await db.stream(sql, values, 500, async (rows) => {
-      const parts: string[] = [];
-      if (!headerWritten) {
-        parts.push(CSV_HEADER + "\n");
-        headerWritten = true;
-      }
-      for (const r of rows) {
-        parts.push(
-          [
-            r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11],
-            (r[12] as Date).toISOString(),
-          ].join(",") + "\n"
-        );
-      }
-      await writeChunk(res, parts.join(""));
-    });
-    if (!headerWritten) res.write(CSV_HEADER + "\n");
+    const CHUNK = 500;
+    for (let i = 0; i < rows.length; i += CHUNK) {
+      const part = rows
+        .slice(i, i + CHUNK)
+        .map(
+          (r) =>
+            [
+              r.waybill_no, r.tenant_id, r.status_code, r.status_label, r.consignee_name,
+              r.consignee_phone, r.customer_name, r.lane_code, r.origin, r.dest,
+              r.weight_g, r.freight_cents, (r.created_at as Date).toISOString(),
+            ].join(",") + "\n"
+        )
+        .join("");
+      await writeChunk(res, i === 0 ? CSV_HEADER + "\n" + part : part);
+    }
+    if (rows.length === 0) res.write(CSV_HEADER + "\n");
     res.end();
   });
 
