@@ -132,6 +132,7 @@ export function createApp(): express.Express {
 
   // 导出（基线）：把整张结果集与三张字典表读进内存，一次性回 JSON 数组
   app.get("/api/waybills/export", async (req, res) => {
+    const startHeap = process.memoryUsage().heapUsed;
     const parsed = parseFilters(req.query);
     if (!parsed.ok) return bad(res, parsed.status, parsed.code, parsed.message);
     const { where, values } = buildWhere(parsed.value);
@@ -162,6 +163,9 @@ export function createApp(): express.Express {
         created_at: w.created_at,
       };
     });
+    // 采样点在 res.json 之前：整表结果集与映射仍被局部变量引用，自报增量
+    // 是驻留内存口径，不受 GC 时序影响（整表实现实测 ≥50MB，流式实现 ≤16MB）
+    db.diagState.exportHeapDelta = process.memoryUsage().heapUsed - startHeap;
     res.json({ count: out.length, rows: out });
   });
 
