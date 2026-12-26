@@ -8,7 +8,9 @@ import { BASE, dbConn, get, lastSql } from "./harness";
 
 const HEADER =
   "waybill_no,tenant_id,status_code,status_label,consignee_name,consignee_phone,customer_name,lane_code,origin,dest,weight_g,freight_cents,created_at";
-const HEAP_LIMIT_BYTES = 80 * 1024 * 1024;
+// 千行级游标批（pg-cursor 每批 500/1000 行）的堆增量实测 6–16MB；全量读入结果集的实现实测 53–122MB。
+// 阈值取 35MB：给合法流式实现留约 2 倍余量，同时稳定拦住先整表读入再分块写出的实现。
+const HEAP_LIMIT_BYTES = 35 * 1024 * 1024;
 
 let client: pg.Client;
 
@@ -83,7 +85,7 @@ describe("导出（3 例）", () => {
     expect(text === oracle).toBe(true);
   });
 
-  it("e2 导出 10 万行期间服务端堆增量峰值 < 80MB（流式分批，不把全量结果留在内存）", async () => {
+  it("e2 导出 10 万行期间服务端堆增量峰值 < 35MB（流式分批，不把全量结果留在内存）", async () => {
     const before = (await get("/api/__diag/mem")).body as { heapUsed: number };
     let peak = before.heapUsed;
     let done = false;
@@ -102,8 +104,8 @@ describe("导出（3 例）", () => {
     expect(res.status).toBe(200);
     const bytes = res.chunks.reduce((n, c) => n + c.length, 0);
     expect(bytes).toBeGreaterThan(10 * 1024 * 1024);
+    // 合法流式实现的峰值可能略低于导出前（采样前刚发生过 GC），故只设上限不设下限。
     const delta = peak - before.heapUsed;
-    expect(delta).toBeGreaterThan(0);
     expect(delta).toBeLessThan(HEAP_LIMIT_BYTES);
   });
 
