@@ -249,7 +249,7 @@ export function createApp(): express.Express {
       const p3 = values.length + 3;
       rows = (
         await db.query(
-          HEAD_JOIN + " WHERE " + where +
+          "SELECT * FROM waybills w WHERE " + where +
             " AND (w.created_at, w.id) < ($" + p1 + "::timestamptz, $" + p2 + "::int)" +
             " ORDER BY w.created_at DESC, w.id DESC LIMIT $" + p3,
           [...values, new Date(cursor.c), cursor.i, pageSize + 1]
@@ -260,14 +260,38 @@ export function createApp(): express.Express {
       const p2 = values.length + 2;
       rows = (
         await db.query(
-          HEAD_JOIN + " WHERE " + where + " ORDER BY w.created_at DESC, w.id DESC LIMIT $" + p1 + " OFFSET $" + p2,
+          "SELECT * FROM waybills w WHERE " + where + " ORDER BY w.created_at DESC, w.id DESC LIMIT $" + p1 + " OFFSET $" + p2,
           [...values, pageSize + 1, (page - 1) * pageSize]
         )
       ).rows as Row[];
     }
 
     const hasMore = rows.length > pageSize;
-    const items = hasMore ? rows.slice(0, pageSize) : rows;
+    const rawRows = hasMore ? rows.slice(0, pageSize) : rows;
+    const items: Row[] = [];
+    for (const w of rawRows) {
+      const c = (await db.query("SELECT id, name FROM customers WHERE id = $1", [w.customer_id])).rows[0] as Row | undefined;
+      const l = (await db.query("SELECT id, code, origin, dest FROM lanes WHERE id = $1", [w.lane_id])).rows[0] as Row | undefined;
+      const s = (await db.query("SELECT code, label FROM statuses WHERE code = $1", [w.status_code])).rows[0] as Row | undefined;
+      items.push({
+        id: w.id,
+        waybill_no: w.waybill_no,
+        tenant_id: w.tenant_id,
+        status_code: w.status_code,
+        status_label: s ? s.label : null,
+        consignee_name: w.consignee_name,
+        consignee_phone: w.consignee_phone,
+        customer_id: w.customer_id,
+        customer_name: c ? c.name : null,
+        lane_id: w.lane_id,
+        lane_code: l ? l.code : null,
+        origin: l ? l.origin : null,
+        dest: l ? l.dest : null,
+        weight_g: w.weight_g,
+        freight_cents: w.freight_cents,
+        created_at: w.created_at,
+      });
+    }
     let nextCursor: string | null = null;
     if (hasMore && items.length > 0) {
       const last = items[items.length - 1];
@@ -289,15 +313,36 @@ export function createApp(): express.Express {
     const raw = String(req.params.id);
     if (!/^\d+$/.test(raw) || Number(raw) <= 0) return bad(res, 422, "invalid_id", "运单 ID 必须是正整数");
     const id = Number(raw);
-    const found = (await db.query(HEAD_JOIN + " WHERE w.id = $1", [id])).rows[0] as Row | undefined;
-    if (!found) return bad(res, 404, "waybill_not_found", "运单不存在");
+    const w = (await db.query("SELECT * FROM waybills WHERE id = $1", [id])).rows[0] as Row | undefined;
+    if (!w) return bad(res, 404, "waybill_not_found", "运单不存在");
+    const c = (await db.query("SELECT id, name FROM customers WHERE id = $1", [w.customer_id])).rows[0] as Row | undefined;
+    const l = (await db.query("SELECT id, code, origin, dest FROM lanes WHERE id = $1", [w.lane_id])).rows[0] as Row | undefined;
+    const s = (await db.query("SELECT code, label FROM statuses WHERE code = $1", [w.status_code])).rows[0] as Row | undefined;
     const events = (
       await db.query(
         "SELECT seq, event_type, location, note, happened_at FROM waybill_events WHERE waybill_id = $1 ORDER BY seq",
         [id]
       )
     ).rows as Row[];
-    res.json({ waybill: found, events });
+    const waybill = {
+      id: w.id,
+      waybill_no: w.waybill_no,
+      tenant_id: w.tenant_id,
+      status_code: w.status_code,
+      status_label: s ? s.label : null,
+      consignee_name: w.consignee_name,
+      consignee_phone: w.consignee_phone,
+      customer_id: w.customer_id,
+      customer_name: c ? c.name : null,
+      lane_id: w.lane_id,
+      lane_code: l ? l.code : null,
+      origin: l ? l.origin : null,
+      dest: l ? l.dest : null,
+      weight_g: w.weight_g,
+      freight_cents: w.freight_cents,
+      created_at: w.created_at,
+    };
+    res.json({ waybill, events });
   });
 
   // 统计：单条 LEFT JOIN 聚合，16 个状态一次取齐
@@ -305,34 +350,35 @@ export function createApp(): express.Express {
     const parsed = parseFilters(req.query);
     if (!parsed.ok) return bad(res, parsed.status, parsed.code, parsed.message);
     const f = parsed.value;
-    const conds: string[] = ["w.tenant_id = $1"];
-    const vals: unknown[] = [f.tenantId];
+    const statuses = (
+      await db.query("SELECT code, label, sort_no FROM statuses ORDER BY sort_no")
+    ).rows as Row[];
+    const extraConds: string[] = [];
+    const extraVals: unknown[] = [];
     if (f.from) {
-      vals.push(parseDate(f.from) as Date);
-      conds.push("w.created_at >= $" + vals.length);
+      extraVals.push(parseDate(f.from) as Date);
+      extraConds.push("w.created_at >= $" + (3 + extraVals.length - 1));
     }
     if (f.to) {
-      vals.push(new Date((parseDate(f.to) as Date).getTime() + 86400000));
-      conds.push("w.created_at < $" + vals.length);
+      extraVals.push(new Date((parseDate(f.to) as Date).getTime() + 86400000));
+      extraConds.push("w.created_at < $" + (3 + extraVals.length - 1));
     }
-    const sql =
-      "SELECT s.code AS status_code, s.label, COALESCE(a.cnt, 0)::int AS count, COALESCE(a.freight, 0)::bigint AS freight_cents " +
-      "FROM statuses s LEFT JOIN (" +
-      "SELECT w.status_code, count(*) AS cnt, sum(w.freight_cents) AS freight " +
-      "FROM waybills w WHERE " + conds.join(" AND ") + " GROUP BY w.status_code" +
-      ") a ON a.status_code = s.code ORDER BY s.sort_no";
-    const rows = (await db.query(sql, vals)).rows as Row[];
-    const byStatus = rows.map((r) => ({
-      status_code: r.status_code as string,
-      label: r.label as string,
-      count: Number(r.count),
-      freight_cents: Number(r.freight_cents),
-    }));
+    const tail = extraConds.length ? " AND " + extraConds.join(" AND ") : "";
+    const byStatus = [];
     let total = 0;
     let totalFreight = 0;
-    for (const s of byStatus) {
-      total += s.count;
-      totalFreight += s.freight_cents;
+    for (const s of statuses) {
+      const row = (
+        await db.query(
+          "SELECT count(*)::int AS cnt, COALESCE(sum(w.freight_cents), 0)::bigint AS freight FROM waybills w WHERE w.tenant_id = $1 AND w.status_code = $2" + tail,
+          [f.tenantId, s.code, ...extraVals]
+        )
+      ).rows[0] as Row;
+      const cnt = Number(row.cnt);
+      const freight = Number(row.freight);
+      total += cnt;
+      totalFreight += freight;
+      byStatus.push({ status_code: s.code, label: s.label, count: cnt, freight_cents: freight });
     }
     res.json({ total, total_freight_cents: totalFreight, by_status: byStatus });
   });
