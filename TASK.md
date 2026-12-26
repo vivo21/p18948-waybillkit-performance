@@ -127,7 +127,7 @@
 - 补丁通道：`solution/optimize.patch`（main→solution-ref）、`alt/fix.patch`（main→alt-ref）与三份规避样本 diff（`evidence/evasion/evade-1/2/3.patch`）。
 - `solution/optimize.patch` 与 `alt/fix.patch` 均只改动 3 个文件：`migrations/002_indexes.sql`、`src/api.ts`、`web/src/WaybillPage.tsx`；在全新 clone 的 `main` 上用 `git apply` 应用后，代码树分别与 `solution-ref`、`alt-ref` 逐文件一致，verifier 均为 28/28（台账 `evidence/ledger-clone-optimize-patch.json`、`ledger-clone-alt-patch.json`）。
 - `solution-ref` / `alt-ref` / `evade-1/2/3` 只携带代码树、`verifier/` 与 `README.md`（各 32 个受控文件）；任务说明、证据链、补丁、实测脚本与 `MANIFEST.sha256` 以 `main` 为准。
-- `verifier/` 8 个文件在六个分支上 blob 哈希逐字节一致（聚合哈希 `55a92ea8eba0`，逐文件哈希见 EVIDENCE §4）。
+- `verifier/` 8 个文件在六个分支上 blob 哈希逐字节一致（聚合哈希 `50c0b2dd6bd540b6`，逐文件哈希见 EVIDENCE §4）。
 
 ## 7. 环境要求与启动步骤
 
