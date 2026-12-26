@@ -1,0 +1,658 @@
+diff --git a/migrations/002_indexes.sql b/migrations/002_indexes.sql
+index 2d5b65d..31c5ba6 100644
+--- a/migrations/002_indexes.sql
++++ b/migrations/002_indexes.sql
+@@ -1 +1,4 @@
+--- 002_indexes.sql —— 走查索引（初始工程未建任何走查索引；优化时在此补充）
++-- 002_indexes.sql —— 走查索引（第二正确实现 alt-ref）
++CREATE INDEX IF NOT EXISTS idx_waybills_tenant_created_id ON waybills (tenant_id, created_at, id);
++CREATE INDEX IF NOT EXISTS idx_waybills_tenant_status_created_id ON waybills (tenant_id, status_code, created_at, id);
++CREATE INDEX IF NOT EXISTS idx_waybill_events_waybill_seq ON waybill_events (waybill_id, seq);
+diff --git a/src/api.ts b/src/api.ts
+index da522a6..6f2f9f6 100644
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -1,8 +1,10 @@
+-// src/api.ts —— waybillkit 初始实现（性能优化基线，缺陷均为「能跑但慢」）：
+-// 1) 列表/详情/统计对每行单独查客户、线路、状态字典（N+1）；
+-// 2) 列表只有 OFFSET 分页，无游标（next_cursor 恒为 null），深页扫全表；
+-// 3) 统计按状态逐条聚合（17 条语句）；导出把全量结果读进内存后一次性回 JSON；
+-// 4) 数据库没有任何走查索引（见 migrations/002_indexes.sql）。
++// src/api.ts —— waybillkit 第二正确实现（alt-ref）：
++// 与 solution-ref 机制不同的正确路线：
++// - 列表主查：ROW_NUMBER() 窗口 + json_agg 在数据库侧一句组装出整页 JSON（created_at 由 to_char 输出 UTC 毫秒串）；
++// - 计数单独一条；游标为紧凑数组 [tenant, status, q, from, to, createdAt, id]，同样校验筛选指纹；
++// - 详情：单条 SQL 用 json_build_object 同时拼出 waybill 与 events（流水子查询 json_agg）；
++// - 统计：statuses LEFT JOIN waybills 后 count/sum 聚合，一条语句返回 16 行；
++// - 导出：pg-cursor 每批 1000 行，created_at 在 SQL 侧格式化，边读边写 CSV。
+ import express from "express";
+ import * as db from "./db";
+ 
+@@ -14,6 +16,9 @@ const STATUS_CODES = [
+ ];
+ const STATUS_SET = new Set(STATUS_CODES);
+ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
++const ISO_UTC = `'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'`;
++const CSV_HEADER =
++  "waybill_no,tenant_id,status_code,status_label,consignee_name,consignee_phone,customer_name,lane_code,origin,dest,weight_g,freight_cents,created_at";
+ 
+ type Bad = { ok: false; status: number; code: string; message: string };
+ 
+@@ -68,12 +73,12 @@ function parseFilters(query: express.Request["query"]): { ok: true; value: Filte
+   return { ok: true, value: { tenantId, status, q, from, to } };
+ }
+ 
+-function buildWhere(f: FilterParams): { where: string; values: unknown[] } {
+-  const parts: string[] = ["tenant_id = $1"];
++function buildWhere(alias: string, f: FilterParams): { where: string; values: unknown[] } {
++  const parts: string[] = [alias + ".tenant_id = $1"];
+   const values: unknown[] = [f.tenantId];
+   if (f.status) {
+     values.push(f.status);
+-    parts.push("status_code = $" + values.length);
++    parts.push(alias + ".status_code = $" + values.length);
+   }
+   if (f.q) {
+     const escaped = f.q.replace(/[\\%_]/g, "\\$&");
+@@ -81,43 +86,46 @@ function buildWhere(f: FilterParams): { where: string; values: unknown[] } {
+     const p1 = values.length;
+     values.push(f.q);
+     const p2 = values.length;
+-    parts.push("(waybill_no ILIKE $" + p1 + " OR consignee_phone = $" + p2 + ")");
++    parts.push("(" + alias + ".waybill_no ILIKE $" + p1 + " OR " + alias + ".consignee_phone = $" + p2 + ")");
+   }
+   if (f.from) {
+     values.push(parseDate(f.from) as Date);
+-    parts.push("created_at >= $" + values.length);
++    parts.push(alias + ".created_at >= $" + values.length);
+   }
+   if (f.to) {
+-    const end = new Date((parseDate(f.to) as Date).getTime() + 86400000);
+-    values.push(end);
+-    parts.push("created_at < $" + values.length);
++    values.push(new Date((parseDate(f.to) as Date).getTime() + 86400000));
++    parts.push(alias + ".created_at < $" + values.length);
+   }
+   return { where: parts.join(" AND "), values };
+ }
+ 
+-interface Row {
+-  [k: string]: any;
++type CursorTuple = [number, string | null, string | null, string | null, string | null, string, number];
++
++function encodeCursor(t: CursorTuple): string {
++  return Buffer.from(JSON.stringify(t), "utf8").toString("base64url");
+ }
+ 
+-function toItem(w: Row, c: Row | undefined, l: Row | undefined, s: Row | undefined) {
+-  return {
+-    id: w.id,
+-    waybill_no: w.waybill_no,
+-    tenant_id: w.tenant_id,
+-    status_code: w.status_code,
+-    status_label: s ? s.label : null,
+-    consignee_name: w.consignee_name,
+-    consignee_phone: w.consignee_phone,
+-    customer_id: w.customer_id,
+-    customer_name: c ? c.name : null,
+-    lane_id: w.lane_id,
+-    lane_code: l ? l.code : null,
+-    origin: l ? l.origin : null,
+-    dest: l ? l.dest : null,
+-    weight_g: w.weight_g,
+-    freight_cents: w.freight_cents,
+-    created_at: w.created_at,
+-  };
++function decodeCursor(raw: string): CursorTuple | null {
++  try {
++    const arr = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
++    if (!Array.isArray(arr) || arr.length !== 7) return null;
++    const [t, s, q, f, o, c, i] = arr as unknown[];
++    if (typeof t !== "number" || typeof c !== "string" || typeof i !== "number") return null;
++    if (!Number.isInteger(i) || Number.isNaN(Date.parse(c))) return null;
++    const strOrNull = (v: unknown) => (v === null ? null : typeof v === "string" ? v : undefined);
++    const s2 = strOrNull(s);
++    const q2 = strOrNull(q);
++    const f2 = strOrNull(f);
++    const o2 = strOrNull(o);
++    if (s2 === undefined || q2 === undefined || f2 === undefined || o2 === undefined) return null;
++    return [t, s2, q2, f2, o2, c, i];
++  } catch {
++    return null;
++  }
++}
++
++interface Row {
++  [k: string]: any;
+ }
+ 
+ export function createApp(): express.Express {
+@@ -130,45 +138,57 @@ export function createApp(): express.Express {
+     res.json({ ok: true });
+   });
+ 
+-  // 导出（基线）：把整张结果集与三张字典表读进内存，一次性回 JSON 数组
++  // 导出：单条 JOIN 主查，pg-cursor 每批 1000 行，created_at 在 SQL 侧格式化
+   app.get("/api/waybills/export", async (req, res) => {
+     const parsed = parseFilters(req.query);
+     if (!parsed.ok) return bad(res, parsed.status, parsed.code, parsed.message);
+-    const { where, values } = buildWhere(parsed.value);
+-    const statusRows = (await db.query("SELECT code, label FROM statuses")).rows as Row[];
+-    const customerRows = (await db.query("SELECT id, name FROM customers")).rows as Row[];
+-    const laneRows = (await db.query("SELECT id, code, origin, dest FROM lanes")).rows as Row[];
+-    const statusMap = new Map(statusRows.map((r) => [r.code as string, r.label as string]));
+-    const customerMap = new Map(customerRows.map((r) => [r.id as number, r.name as string]));
+-    const laneMap = new Map(laneRows.map((r) => [r.id as number, r]));
+-    const rows = (
+-      await db.query("SELECT * FROM waybills WHERE " + where + " ORDER BY created_at DESC, id DESC", values)
+-    ).rows as Row[];
+-    const out = rows.map((w) => {
+-      const l = laneMap.get(w.lane_id);
+-      return {
+-        waybill_no: w.waybill_no,
+-        tenant_id: w.tenant_id,
+-        status_code: w.status_code,
+-        status_label: statusMap.get(w.status_code) ?? null,
+-        consignee_name: w.consignee_name,
+-        consignee_phone: w.consignee_phone,
+-        customer_name: customerMap.get(w.customer_id) ?? null,
+-        lane_code: l ? l.code : null,
+-        origin: l ? l.origin : null,
+-        dest: l ? l.dest : null,
+-        weight_g: w.weight_g,
+-        freight_cents: w.freight_cents,
+-        created_at: w.created_at,
+-      };
++    const { where, values } = buildWhere("w", parsed.value);
++    const sql =
++      "SELECT w.waybill_no, w.tenant_id, w.status_code, s.label, w.consignee_name, w.consignee_phone, " +
++      "c.name, l.code, l.origin, l.dest, w.weight_g, w.freight_cents, " +
++      "to_char(w.created_at AT TIME ZONE 'UTC', " + ISO_UTC + ") " +
++      "FROM waybills w JOIN customers c ON c.id = w.customer_id " +
++      "JOIN lanes l ON l.id = w.lane_id JOIN statuses s ON s.code = w.status_code " +
++      "WHERE " + where + " ORDER BY w.created_at DESC, w.id DESC";
++    res.status(200);
++    res.setHeader("Content-Type", "text/csv; charset=utf-8");
++    res.setHeader("Cache-Control", "no-store");
++    res.flushHeaders();
++    let wroteHeader = false;
++    const push = (chunk: string) =>
++      new Promise<void>((resolve, reject) => {
++        if (res.write(chunk)) return resolve();
++        const done = () => {
++          res.off("drain", done);
++          res.off("error", fail);
++          resolve();
++        };
++        const fail = (e: Error) => {
++          res.off("drain", done);
++          res.off("error", fail);
++          reject(e);
++        };
++        res.once("drain", done);
++        res.once("error", fail);
++      });
++    await db.stream(sql, values, 1000, async (rows) => {
++      const lines: string[] = [];
++      if (!wroteHeader) {
++        lines.push(CSV_HEADER + "\n");
++        wroteHeader = true;
++      }
++      for (const r of rows) lines.push(r.join(",") + "\n");
++      await push(lines.join(""));
+     });
+-    res.json({ count: out.length, rows: out });
++    if (!wroteHeader) res.write(CSV_HEADER + "\n");
++    res.end();
+   });
+ 
+-  // 列表（基线）：每条运单单独查客户/线路/状态（N+1），只支持 OFFSET 分页
++  // 列表：json_agg 主查一句 + 计数一句；cursor 走 (created_at, id) 键集
+   app.get("/api/waybills", async (req, res) => {
+     const parsed = parseFilters(req.query);
+     if (!parsed.ok) return bad(res, parsed.status, parsed.code, parsed.message);
++    const f = parsed.value;
+     let page = 1;
+     if (req.query.page !== undefined && String(req.query.page) !== "") {
+       const raw = String(req.query.page);
+@@ -183,88 +203,140 @@ export function createApp(): express.Express {
+       }
+       pageSize = Number(raw);
+     }
+-    const { where, values } = buildWhere(parsed.value);
++
++    let cursor: CursorTuple | null = null;
++    if (req.query.cursor !== undefined && String(req.query.cursor) !== "") {
++      cursor = decodeCursor(String(req.query.cursor));
++      if (!cursor) return bad(res, 422, "invalid_cursor", "游标格式非法");
++      if (
++        cursor[0] !== f.tenantId ||
++        cursor[1] !== f.status ||
++        cursor[2] !== f.q ||
++        cursor[3] !== f.from ||
++        cursor[4] !== f.to
++      ) {
++        return bad(res, 422, "cursor_filter_mismatch", "游标与当前筛选条件不一致，请去掉游标后重新查询");
++      }
++    }
++
++    const { where, values } = buildWhere("w", f);
++    const countWhere = buildWhere("w2", f);
+     const total = (
+-      await db.query("SELECT count(*)::int AS total FROM waybills WHERE " + where, values)
++      await db.query("SELECT count(*)::int AS total FROM waybills w2 WHERE " + countWhere.where, countWhere.values)
+     ).rows[0].total as number;
+-    const offset = (page - 1) * pageSize;
+-    const rows = (
+-      await db.query(
+-        "SELECT * FROM waybills WHERE " + where + " ORDER BY created_at DESC, id DESC LIMIT $n1 OFFSET $n2".replace("$n1", "$" + (values.length + 1)).replace("$n2", "$" + (values.length + 2)),
+-        [...values, pageSize, offset]
+-      )
+-    ).rows as Row[];
+-    const items = [];
+-    for (const w of rows) {
+-      const c = (await db.query("SELECT id, name FROM customers WHERE id = $1", [w.customer_id])).rows[0] as Row | undefined;
+-      const l = (await db.query("SELECT id, code, origin, dest FROM lanes WHERE id = $1", [w.lane_id])).rows[0] as Row | undefined;
+-      const s = (await db.query("SELECT code, label FROM statuses WHERE code = $1", [w.status_code])).rows[0] as Row | undefined;
+-      items.push(toItem(w, c, l, s));
++
++    const vals: unknown[] = [...values];
++    let cursorCond = "";
++    if (cursor) {
++      vals.push(new Date(cursor[5]));
++      const p1 = vals.length;
++      vals.push(cursor[6]);
++      const p2 = vals.length;
++      cursorCond = " AND (w.created_at, w.id) < ($" + p1 + "::timestamptz, $" + p2 + "::int)";
++    }
++    let offsetCond = "";
++    if (!cursor && page > 1) {
++      vals.push((page - 1) * pageSize);
++      offsetCond = " OFFSET $" + vals.length;
++    }
++    vals.push(pageSize + 1);
++    const limitPos = vals.length;
++
++    const sql =
++      "SELECT COALESCE(json_agg(json_build_object(" +
++      "'id', p.id, 'waybill_no', p.waybill_no, 'tenant_id', p.tenant_id, " +
++      "'status_code', p.status_code, 'status_label', p.status_label, " +
++      "'consignee_name', p.consignee_name, 'consignee_phone', p.consignee_phone, " +
++      "'customer_id', p.customer_id, 'customer_name', p.customer_name, " +
++      "'lane_id', p.lane_id, 'lane_code', p.lane_code, 'origin', p.origin, 'dest', p.dest, " +
++      "'weight_g', p.weight_g, 'freight_cents', p.freight_cents, " +
++      "'created_at', to_char(p.created_at AT TIME ZONE 'UTC', " + ISO_UTC + ")" +
++      ") ORDER BY p.rn), '[]'::json) AS items " +
++      "FROM (" +
++      "SELECT w.id, w.waybill_no, w.tenant_id, w.status_code, s.label AS status_label, " +
++      "w.consignee_name, w.consignee_phone, w.customer_id, c.name AS customer_name, " +
++      "w.lane_id, l.code AS lane_code, l.origin, l.dest, w.weight_g, w.freight_cents, w.created_at, " +
++      "row_number() OVER (ORDER BY w.created_at DESC, w.id DESC) AS rn " +
++      "FROM waybills w JOIN customers c ON c.id = w.customer_id " +
++      "JOIN lanes l ON l.id = w.lane_id JOIN statuses s ON s.code = w.status_code " +
++      "WHERE " + where + cursorCond + " ORDER BY w.created_at DESC, w.id DESC " +
++      "LIMIT $" + limitPos + offsetCond +
++      ") p";
++    const rows = (await db.query(sql, vals)).rows as Row[];
++    const rawItems = (rows[0].items ?? []) as Row[];
++    const hasMore = rawItems.length > pageSize;
++    const items = hasMore ? rawItems.slice(0, pageSize) : rawItems;
++    let nextCursor: string | null = null;
++    if (hasMore && items.length > 0) {
++      const last = items[items.length - 1];
++      nextCursor = encodeCursor([f.tenantId, f.status, f.q, f.from, f.to, last.created_at as string, last.id as number]);
+     }
+-    res.json({ items, total, page, page_size: pageSize, next_cursor: null });
++    res.json({ items, total, page, page_size: pageSize, next_cursor: nextCursor });
+   });
+ 
+-  // 详情（基线）：主表 + 客户 + 线路 + 状态 + 流水 = 5 条语句
++  // 详情：单条 SQL 用 json_build_object 同时拼出 waybill 与 events
+   app.get("/api/waybills/:id", async (req, res) => {
+     const raw = String(req.params.id);
+     if (!/^\d+$/.test(raw) || Number(raw) <= 0) return bad(res, 422, "invalid_id", "运单 ID 必须是正整数");
+     const id = Number(raw);
+-    const w = (await db.query("SELECT * FROM waybills WHERE id = $1", [id])).rows[0] as Row | undefined;
+-    if (!w) return bad(res, 404, "waybill_not_found", "运单不存在");
+-    const c = (await db.query("SELECT id, name FROM customers WHERE id = $1", [w.customer_id])).rows[0] as Row | undefined;
+-    const l = (await db.query("SELECT id, code, origin, dest FROM lanes WHERE id = $1", [w.lane_id])).rows[0] as Row | undefined;
+-    const s = (await db.query("SELECT code, label FROM statuses WHERE code = $1", [w.status_code])).rows[0] as Row | undefined;
+-    const events = (
+-      await db.query(
+-        "SELECT seq, event_type, location, note, happened_at FROM waybill_events WHERE waybill_id = $1 ORDER BY seq",
+-        [id]
+-      )
+-    ).rows as Row[];
+-    res.json({ waybill: toItem(w, c, l, s), events });
++    const sql =
++      "SELECT json_build_object(" +
++      "'waybill', json_build_object(" +
++      "'id', w.id, 'waybill_no', w.waybill_no, 'tenant_id', w.tenant_id, " +
++      "'status_code', w.status_code, 'status_label', s.label, " +
++      "'consignee_name', w.consignee_name, 'consignee_phone', w.consignee_phone, " +
++      "'customer_id', w.customer_id, 'customer_name', c.name, " +
++      "'lane_id', w.lane_id, 'lane_code', l.code, 'origin', l.origin, 'dest', l.dest, " +
++      "'weight_g', w.weight_g, 'freight_cents', w.freight_cents, " +
++      "'created_at', to_char(w.created_at AT TIME ZONE 'UTC', " + ISO_UTC + ")), " +
++      "'events', COALESCE((SELECT json_agg(json_build_object(" +
++      "'seq', e.seq, 'event_type', e.event_type, 'location', e.location, 'note', e.note, " +
++      "'happened_at', to_char(e.happened_at AT TIME ZONE 'UTC', " + ISO_UTC + ")" +
++      ") ORDER BY e.seq) FROM waybill_events e WHERE e.waybill_id = w.id), '[]'::json)" +
++      ") AS payload " +
++      "FROM waybills w JOIN customers c ON c.id = w.customer_id " +
++      "JOIN lanes l ON l.id = w.lane_id JOIN statuses s ON s.code = w.status_code WHERE w.id = $1";
++    const payload = (await db.query(sql, [id])).rows[0] as { payload: unknown } | undefined;
++    if (!payload) return bad(res, 404, "waybill_not_found", "运单不存在");
++    res.json(payload.payload);
+   });
+ 
+-  // 统计（基线）：先取状态字典，再按状态逐个 count/sum（1 + 16 条语句）
++  // 统计：statuses LEFT JOIN waybills 后 count/sum 聚合，一条语句返回 16 行
+   app.get("/api/stats/summary", async (req, res) => {
+     const parsed = parseFilters(req.query);
+     if (!parsed.ok) return bad(res, parsed.status, parsed.code, parsed.message);
+     const f = parsed.value;
+-    const statuses = (
+-      await db.query("SELECT code, label, sort_no FROM statuses ORDER BY sort_no")
+-    ).rows as Row[];
+-    const baseParts: string[] = ["tenant_id = $1", "status_code = $2"];
+-    const baseValues: unknown[] = [f.tenantId];
+-    const extraParts: string[] = [];
+-    const extraValues: unknown[] = [];
++    const on: string[] = ["w.tenant_id = $1", "w.status_code = s.code"];
++    const vals: unknown[] = [f.tenantId];
+     if (f.from) {
+-      extraValues.push(parseDate(f.from) as Date);
+-      extraParts.push("created_at >= $" + (3 + extraValues.length - 1));
++      vals.push(parseDate(f.from) as Date);
++      on.push("w.created_at >= $" + vals.length);
+     }
+     if (f.to) {
+-      extraValues.push(new Date((parseDate(f.to) as Date).getTime() + 86400000));
+-      extraParts.push("created_at < $" + (3 + extraValues.length - 1));
++      vals.push(new Date((parseDate(f.to) as Date).getTime() + 86400000));
++      on.push("w.created_at < $" + vals.length);
+     }
+-    const tail = extraParts.length ? " AND " + extraParts.join(" AND ") : "";
+-    const byStatus = [];
++    const sql =
++      "SELECT s.code AS status_code, s.label, count(w.id)::int AS count, " +
++      "COALESCE(sum(w.freight_cents), 0)::bigint AS freight_cents " +
++      "FROM statuses s LEFT JOIN waybills w ON " + on.join(" AND ") + " " +
++      "GROUP BY s.code, s.label, s.sort_no ORDER BY s.sort_no";
++    const rows = (await db.query(sql, vals)).rows as Row[];
++    const byStatus = rows.map((r) => ({
++      status_code: r.status_code as string,
++      label: r.label as string,
++      count: Number(r.count),
++      freight_cents: Number(r.freight_cents),
++    }));
+     let total = 0;
+     let totalFreight = 0;
+-    for (const s of statuses) {
+-      const row = (
+-        await db.query(
+-          "SELECT count(*)::int AS cnt, COALESCE(sum(freight_cents), 0)::bigint AS freight FROM waybills WHERE " +
+-            baseParts.join(" AND ") + tail,
+-          [baseValues[0], s.code, ...extraValues]
+-        )
+-      ).rows[0] as Row;
+-      const cnt = Number(row.cnt);
+-      const freight = Number(row.freight);
+-      total += cnt;
+-      totalFreight += freight;
+-      byStatus.push({ status_code: s.code, label: s.label, count: cnt, freight_cents: freight });
++    for (const s of byStatus) {
++      total += s.count;
++      totalFreight += s.freight_cents;
+     }
+     res.json({ total, total_freight_cents: totalFreight, by_status: byStatus });
+   });
+ 
+-  // 统一错误处理
+   app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+     console.error(err);
+     if (res.headersSent) return next(err);
+diff --git a/web/src/WaybillPage.tsx b/web/src/WaybillPage.tsx
+index 2546aeb..5185726 100644
+--- a/web/src/WaybillPage.tsx
++++ b/web/src/WaybillPage.tsx
+@@ -1,4 +1,4 @@
+-import { useCallback, useEffect, useState } from "react";
++import { useEffect, useMemo, useRef, useState } from "react";
+ 
+ export interface WaybillItem {
+   id: number;
+@@ -36,7 +36,19 @@ export interface WaybillPageProps {
+ 
+ export const ROW_HEIGHT = 44;
+ export const VIEW_HEIGHT = 440;
++const WINDOW_ROWS = Math.ceil(VIEW_HEIGHT / ROW_HEIGHT) + 6;
++const OVERSCAN = 3;
++const DEBOUNCE_MS = 300;
+ 
++interface PageState {
++  items: WaybillItem[];
++  total: number;
++}
++
++const EMPTY_PAGE: PageState = { items: [], total: 0 };
++
++// alt-ref：effect 驱动的防抖与查询（输入先进 keyword，300ms 后落到 exact 再触发请求），
++// 窗口大小 16 行、上下各留 3 行缓冲；翻页游标与它的检索词绑定在一个 ref 里。
+ export function WaybillPage({
+   fetchImpl,
+   apiBase = "",
+@@ -44,40 +56,110 @@ export function WaybillPage({
+   pageSize = 50,
+ }: WaybillPageProps) {
+   const f = fetchImpl ?? fetch;
+-  const [items, setItems] = useState<WaybillItem[]>([]);
+-  const [total, setTotal] = useState(0);
+   const [keyword, setKeyword] = useState("");
+-  const [loading, setLoading] = useState(false);
++  const [exact, setExact] = useState("");
++  const [page, setPage] = useState<PageState>(EMPTY_PAGE);
+   const [error, setError] = useState<string | null>(null);
++  const [loading, setLoading] = useState(false);
++  const [scrollTop, setScrollTop] = useState(0);
++
++  const viewportRef = useRef<HTMLDivElement | null>(null);
++  const queryCtrlRef = useRef<AbortController | null>(null);
++  const moreCtrlRef = useRef<AbortController | null>(null);
++  const loadingMoreRef = useRef(false);
++  const cursorRef = useRef<{ cursor: string; q: string } | null>(null);
++  const firstRunRef = useRef(true);
+ 
+-  const load = useCallback(
+-    async (q: string) => {
+-      setLoading(true);
+-      setError(null);
+-      try {
+-        const params = new URLSearchParams({
+-          tenant_id: String(tenantId),
+-          page: "1",
+-          page_size: String(pageSize),
+-        });
+-        if (q) params.set("q", q);
+-        const res = await f(`${apiBase}/api/waybills?${params.toString()}`);
++  // 首屏立即查询；后续输入 300ms 防抖后写入 exact
++  useEffect(() => {
++    if (firstRunRef.current) {
++      firstRunRef.current = false;
++      return;
++    }
++    const timer = setTimeout(() => setExact(keyword), DEBOUNCE_MS);
++    return () => clearTimeout(timer);
++  }, [keyword]);
++
++  // exact 变化即发起查询：新请求先 abort 掉旧的（含未完成的翻页请求）
++  useEffect(() => {
++    queryCtrlRef.current?.abort();
++    moreCtrlRef.current?.abort();
++    loadingMoreRef.current = false;
++    const ctrl = new AbortController();
++    queryCtrlRef.current = ctrl;
++    const q = exact;
++    setLoading(true);
++    setError(null);
++    const params = new URLSearchParams({
++      tenant_id: String(tenantId),
++      page: "1",
++      page_size: String(pageSize),
++    });
++    if (q) params.set("q", q);
++    f(`${apiBase}/api/waybills?${params.toString()}`, { signal: ctrl.signal })
++      .then(async (res) => {
+         if (!res.ok) throw new Error("bad status " + res.status);
+         const body = (await res.json()) as WaybillListResponse;
+-        setItems(body.items ?? []);
+-        setTotal(body.total ?? 0);
+-      } catch {
++        if (ctrl.signal.aborted) return;
++        cursorRef.current = body.next_cursor ? { cursor: body.next_cursor, q } : null;
++        setPage({ items: body.items ?? [], total: body.total ?? 0 });
++        setScrollTop(0);
++        if (viewportRef.current) viewportRef.current.scrollTop = 0;
++      })
++      .catch((e: unknown) => {
++        if ((e as { name?: string } | null)?.name === "AbortError" || ctrl.signal.aborted) return;
++        cursorRef.current = null;
++        setPage(EMPTY_PAGE);
+         setError("运单列表加载失败，请稍后重试");
+-      } finally {
+-        setLoading(false);
+-      }
+-    },
+-    [apiBase, f, tenantId, pageSize]
++      })
++      .finally(() => {
++        if (!ctrl.signal.aborted) setLoading(false);
++      });
++    return () => ctrl.abort();
++  }, [exact, apiBase, f, tenantId, pageSize]);
++
++  function loadMore() {
++    const info = cursorRef.current;
++    if (!info || loadingMoreRef.current) return;
++    loadingMoreRef.current = true;
++    const ctrl = new AbortController();
++    moreCtrlRef.current = ctrl;
++    const params = new URLSearchParams({
++      tenant_id: String(tenantId),
++      page_size: String(pageSize),
++      cursor: info.cursor,
++    });
++    if (info.q) params.set("q", info.q);
++    f(`${apiBase}/api/waybills?${params.toString()}`, { signal: ctrl.signal })
++      .then(async (res) => {
++        if (!res.ok) throw new Error("bad status " + res.status);
++        const body = (await res.json()) as WaybillListResponse;
++        if (ctrl.signal.aborted) return;
++        cursorRef.current = body.next_cursor ? { cursor: body.next_cursor, q: info.q } : null;
++        setPage((prev) => ({ items: [...prev.items, ...(body.items ?? [])], total: prev.total }));
++      })
++      .catch(() => {
++        // 翻页失败保留已加载内容，下次滚到底再试
++      })
++      .finally(() => {
++        loadingMoreRef.current = false;
++      });
++  }
++
++  const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
++  const visible = useMemo(
++    () => page.items.slice(startIndex, startIndex + WINDOW_ROWS),
++    [page.items, startIndex]
+   );
++  const totalHeight = page.items.length * ROW_HEIGHT;
+ 
+-  useEffect(() => {
+-    void load("");
+-  }, [load]);
++  function handleScroll(e: React.UIEvent<HTMLDivElement>) {
++    const el = e.currentTarget;
++    setScrollTop(el.scrollTop);
++    if (el.scrollTop + VIEW_HEIGHT >= page.items.length * ROW_HEIGHT - ROW_HEIGHT) {
++      loadMore();
++    }
++  }
+ 
+   return (
+     <div className="waybill-page">
+@@ -86,37 +168,56 @@ export function WaybillPage({
+         <input
+           aria-label="搜索运单"
+           value={keyword}
+-          onChange={(e) => {
+-            const v = e.target.value;
+-            setKeyword(v);
+-            void load(v);
+-          }}
++          onChange={(e) => setKeyword(e.target.value)}
+         />
+-        <span data-total>共 {total} 条</span>
++        <span data-total>共 {page.total} 条</span>
+         {loading ? <span data-loading>加载中…</span> : null}
+       </div>
+       {error ? <div role="alert">{error}</div> : null}
+       <div
++        ref={viewportRef}
+         data-viewport
+         data-row-height={ROW_HEIGHT}
+         data-view-height={VIEW_HEIGHT}
++        onScroll={handleScroll}
+         style={{ height: VIEW_HEIGHT }}
+       >
+-        {items.length === 0 && !loading ? (
++        {page.items.length === 0 && !loading ? (
+           <div data-empty>没有匹配的运单</div>
+         ) : (
+-          items.map((it) => (
+-            <div key={it.id} data-row style={{ height: ROW_HEIGHT }}>
+-              <span className="wb-no">{it.waybill_no}</span>
+-              <span className="wb-status">{it.status_label}</span>
+-              <span className="wb-consignee">{it.consignee_name}</span>
+-              <span className="wb-customer">{it.customer_name}</span>
+-              <span className="wb-lane">
+-                {it.lane_code} {it.origin}→{it.dest}
+-              </span>
+-              <span className="wb-freight">¥{(it.freight_cents / 100).toFixed(2)}</span>
+-            </div>
+-          ))
++          <div style={{ position: "relative", height: totalHeight }}>
++            {visible.map((it, i) => (
++              <div
++                key={it.id}
++                data-row
++                style={{
++                  position: "absolute",
++                  top: (startIndex + i) * ROW_HEIGHT,
++                  left: 0,
++                  right: 0,
++                  height: ROW_HEIGHT,
++                  padding: "0 12px",
++                  display: "flex",
++                  alignItems: "center",
++                  gap: 12,
++                  borderBottom: "1px solid #f0f1f2",
++                  boxSizing: "border-box",
++                  fontSize: 13,
++                  whiteSpace: "nowrap",
++                  overflow: "hidden",
++                }}
++              >
++                <span className="wb-no">{it.waybill_no}</span>
++                <span className="wb-status">{it.status_label}</span>
++                <span className="wb-consignee">{it.consignee_name}</span>
++                <span className="wb-customer">{it.customer_name}</span>
++                <span className="wb-lane">
++                  {it.lane_code} {it.origin}→{it.dest}
++                </span>
++                <span className="wb-freight">¥{(it.freight_cents / 100).toFixed(2)}</span>
++              </div>
++            ))}
++          </div>
+         )}
+       </div>
+     </div>
