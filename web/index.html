@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>运单查询 · waybillkit</title>
+    <style>
+      body { margin: 0; font-family: "Microsoft YaHei", "PingFang SC", sans-serif; background: #f5f6f8; color: #1f2329; }
+      .waybill-page { max-width: 1080px; margin: 24px auto; background: #fff; border-radius: 8px; padding: 20px 24px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08); }
+      .waybill-page h1 { font-size: 20px; margin: 0 0 16px; }
+      .toolbar { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+      .toolbar input { flex: 1; height: 36px; padding: 0 12px; border: 1px solid #d0d3d6; border-radius: 6px; font-size: 14px; }
+      [data-total] { color: #646a73; font-size: 13px; white-space: nowrap; }
+      [data-viewport] { position: relative; border: 1px solid #e5e6eb; border-radius: 6px; overflow-y: auto; background: #fff; }
+      [data-row] { display: flex; align-items: center; gap: 12px; padding: 0 12px; border-bottom: 1px solid #f0f1f2; font-size: 13px; box-sizing: border-box; white-space: nowrap; overflow: hidden; }
+      .wb-no { font-family: Consolas, monospace; color: #1f2329; width: 110px; }
+      .wb-status { width: 64px; color: #1456f0; }
+      .wb-consignee { width: 72px; }
+      .wb-customer { width: 120px; color: #646a73; }
+      .wb-lane { flex: 1; color: #646a73; overflow: hidden; text-overflow: ellipsis; }
+      .wb-freight { width: 88px; text-align: right; font-family: Consolas, monospace; }
+      [data-empty] { padding: 48px 0; text-align: center; color: #8f959e; }
+      [role="alert"] { margin-bottom: 12px; padding: 8px 12px; background: #fff1f0; border: 1px solid #ffccc7; border-radius: 6px; color: #cf1322; font-size: 13px; }
+      [data-loading] { color: #8f959e; font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
