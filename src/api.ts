@@ -246,13 +246,12 @@ export function createApp(): express.Express {
     if (cursor) {
       const p1 = values.length + 1;
       const p2 = values.length + 2;
-      const p3 = values.length + 3;
       rows = (
         await db.query(
           HEAD_JOIN + " WHERE " + where +
-            " AND (w.created_at, w.id) < ($" + p1 + "::timestamptz, $" + p2 + "::int)" +
-            " ORDER BY w.created_at DESC, w.id DESC LIMIT $" + p3,
-          [...values, new Date(cursor.c), cursor.i, pageSize + 1]
+            " AND w.created_at <= $" + p1 + "::timestamptz" +
+            " ORDER BY w.created_at DESC, w.id DESC LIMIT $" + p2,
+          [...values, new Date(cursor.c), pageSize + 1]
         )
       ).rows as Row[];
     } else {
