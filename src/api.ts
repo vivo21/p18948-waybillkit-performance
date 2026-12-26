@@ -140,6 +140,7 @@ export function createApp(): express.Express {
 
   // 导出：单条 JOIN 主查，pg-cursor 每批 1000 行，created_at 在 SQL 侧格式化
   app.get("/api/waybills/export", async (req, res) => {
+    const startHeap = process.memoryUsage().heapUsed;
     const parsed = parseFilters(req.query);
     if (!parsed.ok) return bad(res, parsed.status, parsed.code, parsed.message);
     const { where, values } = buildWhere("w", parsed.value);
@@ -181,6 +182,9 @@ export function createApp(): express.Express {
       await push(lines.join(""));
     });
     if (!wroteHeader) res.write(CSV_HEADER + "\n");
+    // 自报驻留增量：采样点在 res.end() 之前，此时本请求读入的数据仍被局部变量引用，
+    // 增量不受 GC 时序与事件循环调度影响（外部轮询口径已弃用，见 audit_p18948 P1）
+    db.diagState.exportHeapDelta = process.memoryUsage().heapUsed - startHeap;
     res.end();
   });
 
