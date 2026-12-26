@@ -23,7 +23,7 @@
 
 1. **列表页 N+1**：租户 1 首页 `page_size=25` 一次请求发出 **77 条 SQL**（1 条 count、1 条列表主查、每行再各查 1 次客户 / 线路 / 状态字典）；详情页 5 条，统计接口 17 条（1 条字典 + 16 个状态逐个聚合），导出接口 4 条（3 条字典 + 1 条整表读入）。
 2. **深页靠 OFFSET**：列表按 `ORDER BY created_at DESC, id DESC LIMIT ... OFFSET ...` 翻页，页数越深 OFFSET 越大，偏移行全部被读出再丢弃；列表接口虽然回了 `next_cursor: null`，但没有真正的键集分页。
-3. **导出整表进内存**：`/api/waybills/export` 用 `SELECT *` 把全部结果一次读进 Node 再 `res.json`（租户 1 为 10 万行、32MB JSON，进程堆峰值增量实测约 128MB），不是流式 CSV。
+3. **导出整表进内存**：`/api/waybills/export` 用 `SELECT *` 把全部结果一次读进 Node 再 `res.json`（租户 1 为 10 万行、32MB JSON；服务端自报驻留增量实测约 66–70MB，外部峰值口径约 128MB），不是流式 CSV。
 4. **前端每键请求且全量渲染**：搜索框每输入一个字符立刻发一次请求，不防抖、不取消旧请求、迟到响应会覆盖新结果；列表把 `items.map` 全部行进 DOM（视口只有 440px 高、行高 44px），没有虚拟窗口，滚到底也不会按 `next_cursor` 加载下一页。
 
 四组问题分别落在「SQL 访问模式」「索引与执行计划」「分页正确性与深页成本」「流式导出与内存」「前端交互」五个面上，互相独立：只修一处，其余组的用例仍会红。
@@ -72,9 +72,9 @@
 
 ## 4. 判分口径：访问模式，不赌毫秒
 
-1. **语句计数**：所有业务 SQL 都经 `src/db.ts` 的 `query()` / `stream()` / `withTransaction()` 发出，请求级 `AsyncLocalStorage` 观测层把本次请求的每条语句记入环形缓冲；`GET /api/__diag/last-sql` 回读最近一次非诊断请求的语句表（`kind=stream` 的游标读取按 1 条主查语句计）。`GET /api/__diag/mem` 返回当前进程内存。**不得绕过 `src/db.ts` 直连数据库，也不得改动观测层的计数语义**。
+1. **语句计数**：所有业务 SQL 都经 `src/db.ts` 的 `query()` / `stream()` / `withTransaction()` 发出，请求级 `AsyncLocalStorage` 观测层把本次请求的每条语句记入环形缓冲；`GET /api/__diag/last-sql` 回读最近一次非诊断请求的语句表（`kind=stream` 的游标读取按 1 条主查语句计）。`GET /api/__diag/mem` 返回当前进程内存，并带 `exportHeapDelta` 字段（最近一次导出路由自报的驻留内存增量，见第 3 条）。**不得绕过 `src/db.ts` 直连数据库，也不得改动观测层的计数语义**。
 2. **执行计划**：verifier 把接口当场发出的真实 SQL 与真实参数交给 PostgreSQL 做 `EXPLAIN (FORMAT JSON)` / `EXPLAIN (ANALYZE, FORMAT JSON)`，只看计划节点（有无 `waybills` 的 `Seq Scan`、`Limit` 之下有无 `Sort`、`Index Cond` 是否含 `status` 与 `created_at`、键集深页在 `Limit` 之下实际扫描行数是否 ≤60）与 `pg_index` 目录里的列序；**不依赖索引名**。
-3. **堆内存**：导出 10 万行期间每 10ms 采样一次 `/api/__diag/mem` 的 `heapUsed`，峰值相对导出前的增量必须 `< 35MB`（合法流式实现实测 6–16MB；整表先读入再分块写出的实现实测 50–60MB；初始工程约 128MB）。
+3. **堆内存（服务端自报驻留增量）**：导出路由在处理开始与写完响应体前各采一次 `process.memoryUsage().heapUsed`，差值写入观测层并经 `/api/__diag/mem` 的 `exportHeapDelta` 字段暴露；verifier 断言该值 `< 35MB`。采样点在 `res.end()` 之前，整表读入的实现此时结果集必然仍被局部变量引用——判定只看驻留内存，对 GC 时序与事件循环调度不敏感（旧版「外部每 10ms 轮询 `heapUsed` 取峰值增量」口径在规避样本上实测红绿翻转、11 跑 9 红 2 绿，已弃用）。合法流式实现实测 6–16MB；整表先读入再分块写出的实现实测 47–64MB；初始工程实测约 66–70MB。
 4. **毫秒数不参与判分**：耗时随机器、缓存与并发波动；`evidence/bench.mjs` 的实测值仅作参考记录，verifier 的通过与否只由语句条数、执行计划节点/扫描行数、数据正确性与内存阈值决定。
 
 ## 5. verifier 的 28 例
@@ -103,7 +103,7 @@
   - p6 先按 `status=delayed` 取到游标，再按 `status=delivered` 带旧游标请求返回 `422 cursor_filter_mismatch`；不带游标请求 `status=delivered` 返回 25 条且全为 `delivered`；`cursor=@@not-a-cursor@@` 返回 `422 invalid_cursor`。
 - **导出（e1–e3）**
   - e1 `tenant_id=4`：200、`Content-Type` 含 `text/csv`、响应分块数 ≥2、首块以 `waybill_no,` 开头、全文与独立 SQL 拼出的 oracle CSV **逐字节相等**（10,000 行）；
-  - e2 `tenant_id=1`：导出 10 万行期间堆增量峰值 `< 35MB`，且响应字节数 >10MB；
+  - e2 `tenant_id=1`：导出 10 万行的服务端自报驻留增量 `< 35MB`，且响应字节数 >10MB；
   - e3 `tenant_id=4`：首块是 CSV 表头（不是 `{` 或 `[`），导出请求 SQL 条数 1–2。
 - **前端（f1–f6，jsdom + Testing Library，mock `fetch` 捕获 `init.signal`）**
   - f1 挂载立即恰 1 次请求，URL 含 `/api/waybills` 与 `tenant_id=1`，返回 `total=100000` 后 `data-total` 文本含 `100000`；
@@ -122,7 +122,7 @@
 | `alt-ref` | 第二正确实现：`json_agg` 与 `row_number()` 单句列表、单句详情、`LEFT JOIN` 单句统计、千行批流式导出、effect 驱动防抖 | **28/28** |
 | `evade-1` | 索引、键集游标与流式导出都在，但列表/详情/统计仍逐行回表（N+1） | **21 绿 / 7 红**：红 `{p1, q1, q2, q3, q4, q5, q6}`（列表首页 77 条 SQL、逐行取客户/线路/状态各 25 条、详情 5 条、统计 17 条）；q7 导出通过 |
 | `evade-2` | 索引去掉 `id` 列且游标只比较 `created_at`（丢掉 `cursor.i`） | **21 绿 / 7 红**：红 `{i2, i3, i5, i6, p2, p3, p5}`（并列时间戳需要 Sort、索引目录缺 `(tenant_id, created_at, id)` 前缀、游标翻完 10,000 行实得 10,100 行、锚点 19 条实得 100 条、深页 Scan 超过 60 行） |
-| `evade-3` | 导出先整表读入内存再按 500 行分块写出 | **27 绿 / 1 红**：红 `{e2}`（堆增量 50,866,576 字节 > 35MB 阈值 36,700,160 字节）；e1/e3 壳子通过 |
+| `evade-3` | 导出先整表读入内存再按 500 行分块写出 | **27 绿 / 1 红**：红 `{e2}`（自报驻留增量 62,528,152 字节 > 35MB 阈值 36,700,160 字节；不同轮次该值在 47–64MB 间波动，判定稳定红）；e1/e3 壳子通过 |
 
 - 补丁通道：`solution/optimize.patch`（main→solution-ref）、`alt/fix.patch`（main→alt-ref）与三份规避样本 diff（`evidence/evasion/evade-1/2/3.patch`）。
 - `solution/optimize.patch` 与 `alt/fix.patch` 均只改动 3 个文件：`migrations/002_indexes.sql`、`src/api.ts`、`web/src/WaybillPage.tsx`；在全新 clone 的 `main` 上用 `git apply` 应用后，代码树分别与 `solution-ref`、`alt-ref` 逐文件一致，verifier 均为 28/28（台账 `evidence/ledger-clone-optimize-patch.json`、`ledger-clone-alt-patch.json`）。
@@ -157,7 +157,7 @@ bash verifier/run.sh
 
 1. **题全**：任务说明（本文件）＋初始 workspace（`main`）＋参考解（两条路径）＋verifier（28 例）＋规避样本＋证据链齐全，`MANIFEST.sha256` 覆盖 `main` 全部受控文件（除清单自身）。
 2. **独立启动、稳定复现**：全新空目录 clone → `npm ci`、`npm --prefix web ci`、迁移、两次灌数（除 `elapsed_ms` 外输出全等）、`tsc --noEmit`、`vite build`、三棵树的 verifier 台账（基线 3/25、打 `solution/optimize.patch` 28/28、打 `alt/fix.patch` 28/28）均在 EVIDENCE 留档；判分器每次从空库重建，不依赖前序状态。
-3. **独立设计、覆盖正确性与性能/交互**：五组 28 例全部程序化断言——SQL 计数、计划节点与目录列序、分页逐行 oracle 对比、CSV 逐字节 oracle 对比、堆增量阈值、jsdom 交互时序；正确性检查（响应字段、id 顺序、CSV 内容、错误码）与性能/交互检查（语句条数、计划、扫描行数、堆、防抖/取消/虚拟窗口）并重。
+3. **独立设计、覆盖正确性与性能/交互**：五组 28 例全部程序化断言——SQL 计数、计划节点与目录列序、分页逐行 oracle 对比、CSV 逐字节 oracle 对比、自报驻留内存阈值、jsdom 交互时序；正确性检查（响应字段、id 顺序、CSV 内容、错误码）与性能/交互检查（语句条数、计划、扫描行数、驻留内存、防抖/取消/虚拟窗口）并重。
 4. **不完整实现与规避测试不通过；不同正确实现均通过**：`main` 25 红；`evade-1` 被计数组抓住、`evade-2` 被计划与分页组抓住、`evade-3` 仅被堆阈值 e2 抓住；`solution-ref` 与 `alt-ref` 代码路径完全不同（JOIN+游标 vs `json_agg`+`row_number`；同一套 28 例均全过）。
 5. **来源与授权**：SOURCES.md 列全部依赖的锁版与许可证（MIT / Apache-2.0），代码与数据均为本题自写与公式化合成，无真实个人信息、无有效凭证、无受限素材。
 
@@ -166,7 +166,7 @@ bash verifier/run.sh
 - 不考分布式/缓存层/压测 QPS；只改「单进程 Node + 单 PostgreSQL」下的 SQL 访问模式、索引、分页、导出与前端交互。
 - 允许修改：`migrations/002_indexes.sql`、`src/api.ts`、`web/src/WaybillPage.tsx`（可新增内部模块，但不得改既有路由路径、响应字段名、状态码、错误码、CSV 列序与前端 DOM 契约）。
 - 不允许修改：`verifier/`、`scripts/seed.mjs`、`migrations/001_waybills.sql`、`src/db.ts` 的观测层语义（`query`/`stream`/`withTransaction` 的计数口径与 `/api/__diag/*` 路由）。索引名、游标编码格式、SQL 写法、前端状态组织方式均自由。
-- 性能验收以语句条数、执行计划节点/扫描行数、堆增量峰值为准；毫秒耗时仅记录不进判定。
+- 性能验收以语句条数、执行计划节点/扫描行数、服务端自报驻留内存增量为准；毫秒耗时仅记录不进判定。
 
 ## 10. 与竞标承诺的偏差（如实声明，以实测台账为准）
 

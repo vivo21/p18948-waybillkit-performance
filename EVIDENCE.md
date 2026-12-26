@@ -55,6 +55,7 @@ node scripts/seed.mjs               # 连跑两次（evidence/runtime/seed-run1.
 | G | `evade-2` 分支 | `21 passed / 7 failed`；红 = `{i2, i3, i5, i6, p2, p3, p5}` | `evidence/ledger-evade-2.json` |
 | H | `evade-3` 分支 | `27 passed / 1 failed`；红 = `{e2}` | `evidence/ledger-evade-3.json` |
 
+- 台账为审核轮 P1 修复后重跑：e2 判定改为服务端自报驻留增量（见 §5），其余 27 例口径未变；六分支红绿集合与修复前完全一致。
 - 基线 3 个绿例是初始工程本来就正确的行为：f1（挂载立即请求 1 次）、f2（空态文案）、p4（越界空页返回空数组与 `next_cursor=null`），不是判分器放水。
 - 补丁通道（在 clone1 上）：`git apply --check solution/optimize.patch` 与 `git apply --check alt/fix.patch` 退出码均为 0；`git apply` 后 `git diff --stat solution-ref -- migrations src web verifier scripts server.js package.json tsconfig.json vitest.config.ts` 与 `git diff --stat alt-ref -- ...` 均无输出（代码路径逐文件一致）；`npx tsc --noEmit` 退出码 0；`git apply -R` 退出码 0 且工作区恢复干净。
 - 两个补丁都只改 3 个文件：`migrations/002_indexes.sql`、`src/api.ts`、`web/src/WaybillPage.tsx`（`git diff --stat main solution-ref`：3 files changed, 318 insertions(+), 137 deletions(-)；`main alt-ref`：3 files changed, 344 insertions(+), 168 deletions(-)）。
@@ -85,16 +86,16 @@ node scripts/seed.mjs               # 连跑两次（evidence/runtime/seed-run1.
 
 | 用例 | 断言原文 | 含义 |
 |---|---|---|
-| e2 | `expected 50866576 to be less than 36700160` | 10 万行导出期间堆增量峰值 50,866,576 字节（≈48.5MiB），阈值 35MiB = 36,700,160 字节 |
+| e2 | `expected 62528152 to be less than 36700160` | 10 万行导出服务端自报驻留增量 62,528,152 字节（≈59.6MiB），阈值 35MiB = 36,700,160 字节；不同轮次该值在 47–64MB 间波动（GC 只能收走瞬时垃圾，驻留结果集收不走），判定始终为红 |
 | e1 / e3 | 通过 | 分块外壳、CSV 内容与 SQL 条数都与流式实现一致，只有内存口径能分辨 |
 
 ## 4. verifier 未被篡改（六个分支逐字节一致）
 
 `git ls-tree -r <branch> verifier` 的 blob 哈希在 `main` / `solution-ref` / `alt-ref` / `evade-1/2/3` 完全一致
-（聚合哈希 `55a92ea8eba0`，8 个文件）：
+（聚合哈希 `50c0b2dd6bd540b6`，8 个文件）：
 
 ```
-cd2912c export.test.ts      02659f2 frontend.test.tsx   83feeb4 global-setup.mts
+3845ce7 export.test.ts      02659f2 frontend.test.tsx   83feeb4 global-setup.mts
 150b1e2 harness.ts          72b68a8 indexplan.test.ts   7ad5bdd pagination.test.ts
 e2b62ce run.sh              dbe21fb sqlcount.test.ts
 ```
