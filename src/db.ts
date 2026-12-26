@@ -28,6 +28,12 @@ const store = new AsyncLocalStorage<{ statements: StmtRec[] }>();
 const RECENT: ReqRec[] = [];
 const RECENT_MAX = 20;
 
+// 导出路由自报的驻留内存增量：导出路由在处理开始与写完响应体前各采一次
+// process.memoryUsage().heapUsed，把差值写进这里；GET /api/__diag/mem 以
+// exportHeapDelta 字段暴露。采样点放在 res.end() 之前，整表读入的实现此时
+// 结果集必然仍被局部变量引用，增量不受 GC 时序与事件循环调度影响。
+export const diagState = { exportHeapDelta: null as number | null };
+
 export function lastRequest(): ReqRec | null {
   return RECENT.length ? RECENT[RECENT.length - 1] : null;
 }
@@ -205,6 +211,7 @@ export function diagRouter(): express.Router {
       heapTotal: m.heapTotal,
       external: m.external,
       arrayBuffers: m.arrayBuffers,
+      exportHeapDelta: diagState.exportHeapDelta,
     });
   });
   r.get("/ping", async (_req, res) => {

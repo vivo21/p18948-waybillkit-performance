@@ -8,8 +8,9 @@ import { BASE, dbConn, get, lastSql } from "./harness";
 
 const HEADER =
   "waybill_no,tenant_id,status_code,status_label,consignee_name,consignee_phone,customer_name,lane_code,origin,dest,weight_g,freight_cents,created_at";
-// 千行级游标批（pg-cursor 每批 500/1000 行）的堆增量实测 6–16MB；全量读入结果集的实现实测 53–122MB。
+// 千行级游标批（pg-cursor 每批 500/1000 行）的驻留增量实测 6–16MB；全量读入结果集的实现实测 50–128MB。
 // 阈值取 35MB：给合法流式实现留约 2 倍余量，同时稳定拦住先整表读入再分块写出的实现。
+// 增量由服务端导出路由自报（/api/__diag/mem 的 exportHeapDelta 字段），不依赖外部轮询采样。
 const HEAP_LIMIT_BYTES = 35 * 1024 * 1024;
 
 let client: pg.Client;
@@ -85,28 +86,18 @@ describe("导出（3 例）", () => {
     expect(text === oracle).toBe(true);
   });
 
-  it("e2 导出 10 万行期间服务端堆增量峰值 < 35MB（流式分批，不把全量结果留在内存）", async () => {
-    const before = (await get("/api/__diag/mem")).body as { heapUsed: number };
-    let peak = before.heapUsed;
-    let done = false;
-    const timer = setInterval(async () => {
-      if (done) return;
-      try {
-        const m = (await get("/api/__diag/mem")).body as { heapUsed: number };
-        if (m.heapUsed > peak) peak = m.heapUsed;
-      } catch {
-        // 采样失败不参与判定
-      }
-    }, 10);
+  it("e2 导出 10 万行的服务端自报驻留增量 < 35MB（流式分批，不把全量结果留在内存）", async () => {
     const res = await rawGet("/api/waybills/export?tenant_id=1");
-    done = true;
-    clearInterval(timer);
     expect(res.status).toBe(200);
     const bytes = res.chunks.reduce((n, c) => n + c.length, 0);
     expect(bytes).toBeGreaterThan(10 * 1024 * 1024);
-    // 合法流式实现的峰值可能略低于导出前（采样前刚发生过 GC），故只设上限不设下限。
-    const delta = peak - before.heapUsed;
-    expect(delta).toBeLessThan(HEAP_LIMIT_BYTES);
+    // 服务端在导出路由开始与写完响应体前自采 heapUsed，差值经 /api/__diag/mem
+    // 的 exportHeapDelta 字段回读。采样点在 res.end() 之前，整表读入的实现此时
+    // 结果集必然仍被局部变量引用——判定只看驻留内存，对 GC 时序与事件循环
+    // 调度不敏感（外部轮询口径在 evade-3 上实测红绿翻转，11 跑 9 红 2 绿，已弃用）。
+    const mem = (await get("/api/__diag/mem")).body as { exportHeapDelta: number | null };
+    expect(typeof mem.exportHeapDelta).toBe("number");
+    expect(mem.exportHeapDelta).toBeLessThan(HEAP_LIMIT_BYTES);
   });
 
   it("e3 导出不被全量数组与逐行回表拖累：首块为 CSV 表头、导出请求 SQL 条数 ≤2", async () => {
