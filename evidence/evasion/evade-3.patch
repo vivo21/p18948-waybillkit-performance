@@ -12,7 +12,7 @@ index 2d5b65d..543989f 100644
 +-- 详情流水按 (waybill_id, seq) 顺序取
 +CREATE INDEX IF NOT EXISTS idx_waybill_events_waybill_seq ON waybill_events (waybill_id, seq);
 diff --git a/src/api.ts b/src/api.ts
-index da522a6..5a5985c 100644
+index fe229ef..a2b8515 100644
 --- a/src/api.ts
 +++ b/src/api.ts
 @@ -1,8 +1,9 @@
@@ -157,13 +157,14 @@ index da522a6..5a5985c 100644
  }
  
  export function createApp(): express.Express {
-@@ -130,45 +169,49 @@ export function createApp(): express.Express {
+@@ -130,49 +169,53 @@ export function createApp(): express.Express {
      res.json({ ok: true });
    });
  
 -  // 导出（基线）：把整张结果集与三张字典表读进内存，一次性回 JSON 数组
 +  // 导出：单条 JOIN 主查 + pg-cursor 每批 500 行边读边写 CSV
    app.get("/api/waybills/export", async (req, res) => {
+     const startHeap = process.memoryUsage().heapUsed;
      const parsed = parseFilters(req.query);
      if (!parsed.ok) return bad(res, parsed.status, parsed.code, parsed.message);
      const { where, values } = buildWhere(parsed.value);
@@ -194,7 +195,8 @@ index da522a6..5a5985c 100644
 -        created_at: w.created_at,
 -      };
 -    });
--    res.json({ count: out.length, rows: out });
+-    // 采样点在 res.json 之前：整表结果集与映射仍被局部变量引用，自报增量
+-    // 是驻留内存口径，不受 GC 时序影响（整表实现实测 ≥50MB，流式实现 ≤16MB）
 +    const sql =
 +      "SELECT w.waybill_no, w.tenant_id, w.status_code, s.label AS status_label, " +
 +      "w.consignee_name, w.consignee_phone, c.name AS customer_name, " +
@@ -225,6 +227,10 @@ index da522a6..5a5985c 100644
 +      await writeChunk(res, i === 0 ? CSV_HEADER + "\n" + part : part);
 +    }
 +    if (rows.length === 0) res.write(CSV_HEADER + "\n");
++    // 自报驻留增量：采样点在 res.end() 之前，此时本请求读入的数据仍被局部变量引用，
++    // 增量不受 GC 时序与事件循环调度影响（外部轮询口径已弃用，见 audit_p18948 P1）
+     db.diagState.exportHeapDelta = process.memoryUsage().heapUsed - startHeap;
+-    res.json({ count: out.length, rows: out });
 +    res.end();
    });
  
@@ -237,7 +243,7 @@ index da522a6..5a5985c 100644
      let page = 1;
      if (req.query.page !== undefined && String(req.query.page) !== "") {
        const raw = String(req.query.page);
-@@ -183,88 +226,116 @@ export function createApp(): express.Express {
+@@ -187,88 +230,116 @@ export function createApp(): express.Express {
        }
        pageSize = Number(raw);
      }

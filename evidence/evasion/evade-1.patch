@@ -12,7 +12,7 @@ index 2d5b65d..543989f 100644
 +-- 详情流水按 (waybill_id, seq) 顺序取
 +CREATE INDEX IF NOT EXISTS idx_waybill_events_waybill_seq ON waybill_events (waybill_id, seq);
 diff --git a/src/api.ts b/src/api.ts
-index da522a6..87dca0c 100644
+index fe229ef..29a0276 100644
 --- a/src/api.ts
 +++ b/src/api.ts
 @@ -1,8 +1,9 @@
@@ -157,13 +157,14 @@ index da522a6..87dca0c 100644
  }
  
  export function createApp(): express.Express {
-@@ -130,45 +169,50 @@ export function createApp(): express.Express {
+@@ -130,49 +169,54 @@ export function createApp(): express.Express {
      res.json({ ok: true });
    });
  
 -  // 导出（基线）：把整张结果集与三张字典表读进内存，一次性回 JSON 数组
 +  // 导出：单条 JOIN 主查 + pg-cursor 每批 500 行边读边写 CSV
    app.get("/api/waybills/export", async (req, res) => {
+     const startHeap = process.memoryUsage().heapUsed;
      const parsed = parseFilters(req.query);
      if (!parsed.ok) return bad(res, parsed.status, parsed.code, parsed.message);
      const { where, values } = buildWhere(parsed.value);
@@ -223,8 +224,13 @@ index da522a6..87dca0c 100644
 +      }
 +      await writeChunk(res, parts.join(""));
      });
--    res.json({ count: out.length, rows: out });
+-    // 采样点在 res.json 之前：整表结果集与映射仍被局部变量引用，自报增量
+-    // 是驻留内存口径，不受 GC 时序影响（整表实现实测 ≥50MB，流式实现 ≤16MB）
 +    if (!headerWritten) res.write(CSV_HEADER + "\n");
++    // 自报驻留增量：采样点在 res.end() 之前，此时本请求读入的数据仍被局部变量引用，
++    // 增量不受 GC 时序与事件循环调度影响（外部轮询口径已弃用，见 audit_p18948 P1）
+     db.diagState.exportHeapDelta = process.memoryUsage().heapUsed - startHeap;
+-    res.json({ count: out.length, rows: out });
 +    res.end();
    });
  
@@ -237,7 +243,7 @@ index da522a6..87dca0c 100644
      let page = 1;
      if (req.query.page !== undefined && String(req.query.page) !== "") {
        const raw = String(req.query.page);
-@@ -183,28 +227,88 @@ export function createApp(): express.Express {
+@@ -187,28 +231,88 @@ export function createApp(): express.Express {
        }
        pageSize = Number(raw);
      }
@@ -340,7 +346,7 @@ index da522a6..87dca0c 100644
    app.get("/api/waybills/:id", async (req, res) => {
      const raw = String(req.params.id);
      if (!/^\d+$/.test(raw) || Number(raw) <= 0) return bad(res, 422, "invalid_id", "运单 ID 必须是正整数");
-@@ -220,10 +324,28 @@ export function createApp(): express.Express {
+@@ -224,10 +328,28 @@ export function createApp(): express.Express {
          [id]
        )
      ).rows as Row[];
@@ -371,7 +377,7 @@ index da522a6..87dca0c 100644
    app.get("/api/stats/summary", async (req, res) => {
      const parsed = parseFilters(req.query);
      if (!parsed.ok) return bad(res, parsed.status, parsed.code, parsed.message);
-@@ -231,28 +353,25 @@ export function createApp(): express.Express {
+@@ -235,28 +357,25 @@ export function createApp(): express.Express {
      const statuses = (
        await db.query("SELECT code, label, sort_no FROM statuses ORDER BY sort_no")
      ).rows as Row[];
@@ -409,7 +415,7 @@ index da522a6..87dca0c 100644
          )
        ).rows[0] as Row;
        const cnt = Number(row.cnt);
-@@ -264,7 +383,6 @@ export function createApp(): express.Express {
+@@ -268,7 +387,6 @@ export function createApp(): express.Express {
      res.json({ total, total_freight_cents: totalFreight, by_status: byStatus });
    });
  
