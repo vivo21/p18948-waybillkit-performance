@@ -1,0 +1,39 @@
+{
+ "branch": "alt-ref",
+ "node": "v22.23.4",
+ "listStmts": 2,
+ "listMs": 185,
+ "detailStmts": 1,
+ "detailMs": 5.1,
+ "statsStmts": 1,
+ "statsMs": 48.3,
+ "statsTotal": 100000,
+ "walk60": {
+  "sumMs": 3593,
+  "lastPageMs": 35.5,
+  "firstPageStmts": 2,
+  "lastPageStmts": 2
+ },
+ "offsetPage60": {
+  "ms": 142.8,
+  "stmts": 2
+ },
+ "exportTenant4": {
+  "status": 200,
+  "bytes": 1282437,
+  "chunks": 20,
+  "ctype": "text/csv; charset=utf-8",
+  "stmts": 1
+ },
+ "exportTenant1": {
+  "status": 200,
+  "bytes": 12749223,
+  "chunks": 200,
+  "ms": 514,
+  "samples": 41,
+  "beforeHeapMB": 14.8,
+  "peakHeapMB": 27.4,
+  "peakDeltaHeapMB": 12.6,
+  "afterDeltaHeapMB": 6.5
+ }
+}

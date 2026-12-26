@@ -1,0 +1,39 @@
+{
+ "branch": "evade-3",
+ "node": "v22.23.4",
+ "listStmts": 2,
+ "listMs": 185.5,
+ "detailStmts": 2,
+ "detailMs": 6.2,
+ "statsStmts": 1,
+ "statsMs": 45.3,
+ "statsTotal": 100000,
+ "walk60": {
+  "sumMs": 3628,
+  "lastPageMs": 136.3,
+  "firstPageStmts": 2,
+  "lastPageStmts": 2
+ },
+ "offsetPage60": {
+  "ms": 34,
+  "stmts": 2
+ },
+ "exportTenant4": {
+  "status": 200,
+  "bytes": 1282437,
+  "chunks": 20,
+  "ctype": "text/csv; charset=utf-8",
+  "stmts": 1
+ },
+ "exportTenant1": {
+  "status": 200,
+  "bytes": 12749223,
+  "chunks": 200,
+  "ms": 887,
+  "samples": 64,
+  "beforeHeapMB": 10.1,
+  "peakHeapMB": 70.2,
+  "peakDeltaHeapMB": 60.1,
+  "afterDeltaHeapMB": 60.2
+ }
+}

@@ -1,0 +1,39 @@
+{
+ "branch": "main",
+ "node": "v22.23.4",
+ "listStmts": 77,
+ "listMs": 322,
+ "detailStmts": 5,
+ "detailMs": 40.6,
+ "statsStmts": 17,
+ "statsMs": 681.1,
+ "statsTotal": 100000,
+ "walk60": {
+  "sumMs": 8514,
+  "lastPageMs": 170.1,
+  "firstPageStmts": 77,
+  "lastPageStmts": 77
+ },
+ "offsetPage60": {
+  "ms": 74.7,
+  "stmts": 77
+ },
+ "exportTenant4": {
+  "status": 200,
+  "bytes": 3232314,
+  "chunks": 50,
+  "ctype": "application/json; charset=utf-8",
+  "stmts": 4
+ },
+ "exportTenant1": {
+  "status": 200,
+  "bytes": 32249101,
+  "chunks": 493,
+  "ms": 916,
+  "samples": 56,
+  "beforeHeapMB": 10.6,
+  "peakHeapMB": 139.1,
+  "peakDeltaHeapMB": 128.5,
+  "afterDeltaHeapMB": 128.5
+ }
+}
