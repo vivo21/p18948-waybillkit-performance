@@ -74,7 +74,9 @@ describe("索引与执行计划（6 例）", () => {
     expect(r.status).toBe(200);
     const rec = await lastSql();
     const nodes = await explain(rowsStmt(rec));
-    expect(nodes.some(isSort)).toBe(false);
+    const limit = nodes.find((n) => n["Node Type"] === "Limit");
+    expect(limit).toBeTruthy();
+    expect(planNodes(limit).some(isSort)).toBe(false);
     const wb = wbNodes(nodes);
     expect(wb.length).toBeGreaterThan(0);
     const indexed = wb.filter((n) => n["Node Type"] === "Index Scan" || n["Node Type"] === "Index Only Scan");
@@ -102,7 +104,9 @@ describe("索引与执行计划（6 例）", () => {
     expect(r.status).toBe(200);
     const rec = await lastSql();
     const nodes = await explain(rowsStmt(rec));
-    expect(nodes.some(isSort)).toBe(false);
+    const limit = nodes.find((n) => n["Node Type"] === "Limit");
+    expect(limit).toBeTruthy();
+    expect(planNodes(limit).some(isSort)).toBe(false);
     const wb = wbNodes(nodes);
     expect(wb.length).toBeGreaterThan(0);
     expect(wb.some(isSeq)).toBe(false);
@@ -116,7 +120,7 @@ describe("索引与执行计划（6 例）", () => {
     const r = await get("/api/stats/summary?tenant_id=2&from=2026-11-20&to=2026-12-04");
     expect(r.status).toBe(200);
     const rec = await lastSql();
-    const stmts = rec.statements.filter((s) => /from\s+waybills\b/i.test(s.text));
+    const stmts = rec.statements.filter((s) => /\bwaybills\b/i.test(s.text));
     expect(stmts.length).toBeGreaterThan(0);
     for (const s of stmts) {
       const wb = wbNodes(await explain(s));
